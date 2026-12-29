@@ -1,11 +1,12 @@
 import AVFoundation
 import CommonCrypto
+import EXNotifications
 import EventKit
 import os.log
 
 
 @objc(ExpoAlarmModule)
-final class ExpoAlarmModule: RCTEventEmitter, UNUserNotificationCenterDelegate, AVAudioPlayerDelegate
+final class ExpoAlarmModule: RCTEventEmitter, NotificationDelegate, AVAudioPlayerDelegate
 {
     var isEditMode = false
     public static var audioPlayer: AVAudioPlayer?
@@ -54,7 +55,7 @@ final class ExpoAlarmModule: RCTEventEmitter, UNUserNotificationCenterDelegate, 
         notificationScheduler.registerNotificationCategories()
         notificationScheduler.restorePollingThreadsFromScheduledNotifications()
         //        startBridgeStatusLogging()
-        UNUserNotificationCenter.current().delegate = self
+        NotificationCenterManager.shared.addDelegate(self)
         
         NotificationCenter.default.addObserver(
             self,
@@ -89,7 +90,7 @@ final class ExpoAlarmModule: RCTEventEmitter, UNUserNotificationCenterDelegate, 
     
     @objc
     override func supportedEvents() -> [String]! {
-        return ["onAlarmNotificationTapped", "onAlarmSnoozeTapped", "onAlarmDismissTapped", "onAlarmMissed", "onNotificationTapped", "onTaskAlarm"]
+        return ["onAlarmNotificationTapped", "onAlarmSnoozeTapped", "onAlarmDismissTapped", "onAlarmMissed"]
     }
     
     // Call this from AppDelegate or Notification Delegate
@@ -118,17 +119,6 @@ final class ExpoAlarmModule: RCTEventEmitter, UNUserNotificationCenterDelegate, 
         sendEvent(withName: "onAlarmMissed", body: [
             "uid": uid,
             "title": title,
-        ])
-    }
-    
-    func emitNotificationTappedEvent(userInfo: [AnyHashable : Any]) {
-        sendEvent(withName: "onNotificationTapped", body: [
-            "userInfo": userInfo
-        ])
-    }
-    func emitTaskAlarmEvent(uid: String) {
-        sendEvent(withName: "onTaskAlarm", body: [
-                "uid": uid,
         ])
     }
     
@@ -241,13 +231,12 @@ final class ExpoAlarmModule: RCTEventEmitter, UNUserNotificationCenterDelegate, 
     }
     
     // The method will be called on the delegate only if the application is in the foreground. If the method is not implemented or the handler is not called in a timely manner then the notification will not be presented. The application can choose to have the notification presented as a sound, badge, alert and/or in the notification list. This decision should be based on whether the information in the notification is otherwise visible to the user.
-    func userNotificationCenter(
-        _ center: UNUserNotificationCenter,
-        willPresent notification: UNNotification,
-        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
-    ) {
+    func willPresent(
+        _ notification: UNNotification,
+        completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) -> Bool {
         let userInfo = notification.request.content.userInfo
-        print("🔔 willPresent triggered for notification: \(userInfo)")
+        print("🔔 willPresent triggered for notification: \(notification.request.identifier)")
         
         guard
             let title = userInfo["title"] as? String,
@@ -256,34 +245,25 @@ final class ExpoAlarmModule: RCTEventEmitter, UNUserNotificationCenterDelegate, 
             let uidStr = userInfo["uid"] as? String
         else {
             os_log("SetInc_Log: ❌ Missing expected fields in notification userInfo", log: log, type: .error)
-            if #available(iOS 14.0, *) {
-                completionHandler([.sound, .banner, .list])
-            } else {
-                completionHandler(.alert)
-            }
-            return
+            return false
         }
         
         manager.setCurrentPlayingAlarm(uidStr)
         let localPath = userInfo["localSoundPath"] as? String
         let volumeLevel = userInfo["volumeLevel"] as? Float ?? 1.0
         let vibration = userInfo["vibration"] as? Bool ?? true
-        let isTaskAlarm = userInfo["isTaskAlarm"] as? Bool ?? false
-        if isTaskAlarm {
-            emitTaskAlarmEvent(uid: uidStr)
-        } else {
-            self.playSound(soundName, localPath: localPath, uuid: uidStr, volume: volumeLevel, vibrate: vibration) {
-                DispatchQueue.main.async {
-                    if #available(iOS 14.0, *) {
-                        completionHandler([.list])
-                    } else {
-                        completionHandler(.alert)
-                    }
+        self.playSound(soundName, localPath: localPath, uuid: uidStr, volume: volumeLevel, vibrate: vibration) {
+            DispatchQueue.main.async {
+                if #available(iOS 14.0, *) {
+                    completionHandler([.list])
+                } else {
+                    completionHandler(.alert)
                 }
             }
-            let timeString = userInfo["timeString"] as? String ?? ""
-            self.emitAlarmTappedEvent(uid: uidStr, title: title, timeString: timeString,id: notification.request.identifier)
         }
+        let timeString = userInfo["timeString"] as? String ?? ""
+        self.emitAlarmTappedEvent(uid: uidStr, title: title, timeString: timeString,id: notification.request.identifier)
+        return true
     }
     
     @objc func applicationDidBecomeActive() {
@@ -353,13 +333,12 @@ final class ExpoAlarmModule: RCTEventEmitter, UNUserNotificationCenterDelegate, 
     }
     
     // The method will be called on the delegate when the user responded to the notification by opening the application, dismissing the notification or choosing a UNNotificationAction. The delegate must be set before the application returns from application:didFinishLaunchingWithOptions:.
-    func userNotificationCenter(
-        _ center: UNUserNotificationCenter,
-        didReceive response: UNNotificationResponse,
-        withCompletionHandler completionHandler: @escaping () -> Void
-    ) {
+    func didReceive(
+        _ response: UNNotificationResponse,
+        completionHandler: @escaping () -> Void
+    ) -> Bool {
         let userInfo = response.notification.request.content.userInfo
-        print("📲 [didReceive] Notification: \(response.notification) \(response.notification.request)", userInfo)
+        print("📲 [didReceive] Notification: \(response.notification.request.identifier)", userInfo)
         guard
             let title = userInfo["title"] as? String,
             let soundName = userInfo["soundName"] as? String,
@@ -367,9 +346,7 @@ final class ExpoAlarmModule: RCTEventEmitter, UNUserNotificationCenterDelegate, 
             let snoozeInterval = userInfo["snoozeInterval"] as? Int
         else {
             os_log("SetInc_Log: ❌ Missing soundName or uid in userInfo", log: log, type: .error)
-            completionHandler()
-            emitNotificationTappedEvent(userInfo: userInfo)
-            return
+            return false
         }
         
         switch response.actionIdentifier {
@@ -387,6 +364,7 @@ final class ExpoAlarmModule: RCTEventEmitter, UNUserNotificationCenterDelegate, 
             self.emitAlarmTappedEvent(uid: uid, title: title, timeString: timeString, id: response.notification.request.identifier)
         }
         completionHandler()
+        return true
     }
     
     private func isSoundAlreadyPlaying() -> Bool {
